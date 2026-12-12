@@ -36,12 +36,13 @@ object Payghaam {
     private lateinit var store: PayghaamStore
     private lateinit var config: PayghaamConfig
     private lateinit var api: ApiClient
+    private lateinit var channelRegistry: ChannelRegistry
+    private lateinit var identifyBatcher: IdentifyBatcher
 
     private var externalId: String? = null
     private var anonymousId: String = ""
     private var languageOverride: String? = null
     private var consentGiven = true
-    private var pendingPushToken: String? = null
     private val sessions = SessionTracker()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var startedActivities = 0
@@ -101,12 +102,18 @@ object Payghaam {
     private fun setupCore(context: Context, cfg: PayghaamConfig) {
         appContext = context.applicationContext
         store = PayghaamStore(appContext)
+        // Before `config`: assigning it is what makes `canSend` true, and FCM's
+        // onNewToken can call registerPushToken from another thread at cold start.
+        // Created after it, these lateinits could be read before they exist.
+        channelRegistry = ChannelRegistry(store.channelRegistryStorage())
+        identifyBatcher = IdentifyBatcher(scope) { batch -> sendIdentify(batch) }
         config = cfg
         api = ApiClient(cfg)
         api.queue = OfflineQueue(appContext, store) { method, path, body ->
             api.rawRequest(method, path, body)
         }
         consentGiven = !cfg.requireConsent
+        currentToken = currentToken ?: store.getStringSync(PayghaamStore.KEY_PUSH_TOKEN)
         externalId = store.getExternalIdSync()
         anonymousId = store.getAnonymousIdSync()
         languageOverride = store.getLanguageSync()
@@ -158,10 +165,8 @@ object Payghaam {
         if (!canSend) return
         try {
             val countSession = sessionStart && sessions.noteForeground()
-            api.identify(
-                externalId = externalId,
-                anonymousId = anonymousId,
-                language = languageOverride,
+            identifyBatcher.add(
+                currentIdentity(),
                 deviceContext = DeviceContext.collect(
                     appContext,
                     sessionStart = countSession,
@@ -174,10 +179,14 @@ object Payghaam {
         }
     }
 
+    /**
+     * Picks up an FCM token that was not known yet when login() sent its
+     * identify. When the token was already known, login carried it and this
+     * registration is skipped as unchanged — no second request.
+     */
     private suspend fun runPostLoginTasks() {
-        val token = pendingPushToken ?: fetchFcmToken()
-        if (token != null) registerPushToken(token)
-        pingDeviceContext(sessionStart = true)
+        val token = fetchFcmToken() ?: return
+        runCatching { registerPushToken(token) }
     }
 
     /**
@@ -246,29 +255,35 @@ object Payghaam {
         api.identityHash = identityHash
         store.setExternalId(externalId)
         if (!canSend) return
-        // Explicitly link anonymous ID with external ID on backend
+        // One request for everything login used to send separately: the
+        // anonymous→known link, the session ping, and the device push token
+        // (attached in sendIdentify). Sent now rather than after the batching
+        // window, because callers expect the link to be underway when this returns.
         try {
-            api.identify(
-                externalId = externalId,
-                anonymousId = anonymousId,
-                language = languageOverride,
+            identifyBatcher.stage(
+                currentIdentity(),
                 deviceContext = DeviceContext.collect(
                     appContext,
-                    sessionStart = false,
+                    sessionStart = sessions.noteForeground(),
                     pushPermission = pushPermissionLabel(),
                     languageOverride = languageOverride,
                 ),
             )
+            identifyBatcher.flush()
         } catch (_: Exception) {}
         scope.launch { runPostLoginTasks() }
     }
 
     suspend fun logout() {
         executeFlushTags(externalId, anonymousId)
+        // Batches carry the identity they were staged for, so whatever is pending
+        // goes to the user who is logging out before the identity changes.
+        if (this::identifyBatcher.isInitialized) runCatching { identifyBatcher.flush() }
         externalId = null
         api.identityHash = null
         store.clearExternalId()
         anonymousId = store.resetAnonymousId()
+        handPushTokenToGuest(currentIdentity())
     }
 
     fun getAnonymousId(): String = anonymousId
@@ -375,23 +390,19 @@ object Payghaam {
     }
 
     suspend fun addEmail(email: String) {
-        if (!canSend) return
-        api.addSubscription(externalId, anonymousId, SubscriptionType.EMAIL, email)
+        registerChannel(SubscriptionType.EMAIL, email)
     }
 
     suspend fun addSms(phoneE164: String) {
-        if (!canSend) return
-        api.addSubscription(externalId, anonymousId, SubscriptionType.SMS, phoneE164)
+        registerChannel(SubscriptionType.SMS, phoneE164)
     }
 
     suspend fun removeEmail(email: String) {
-        if (!canSend) return
-        api.removeSubscription(externalId, anonymousId, SubscriptionType.EMAIL, email)
+        removeChannel(SubscriptionType.EMAIL, email)
     }
 
     suspend fun removeSms(phoneE164: String) {
-        if (!canSend) return
-        api.removeSubscription(externalId, anonymousId, SubscriptionType.SMS, phoneE164)
+        removeChannel(SubscriptionType.SMS, phoneE164)
     }
 
     /** Returns true if notification permission is granted (or not required on API < 33). */
@@ -410,16 +421,8 @@ object Payghaam {
     }
 
     suspend fun registerPushToken(token: String) {
-        currentToken = token
-        if (!canSend) return
-        api.addSubscription(
-            externalId = externalId,
-            anonymousId = anonymousId,
-            type = SubscriptionType.ANDROID_PUSH,
-            token = token,
-            deviceOs = "Android ${Build.VERSION.RELEASE}",
-        )
-        pendingPushToken = null
+        rememberPushToken(token)
+        registerChannel(SubscriptionType.ANDROID_PUSH, token, pushChannelExtras())
     }
 
     /** Report a push delivery/engagement receipt (delivered | opened | clicked). */
@@ -508,14 +511,25 @@ object Payghaam {
      * Clears the identity [persistBridgeConfig] set — call from a wrapper's
      * `logout()`. [persistBridgeConfig] only ever *sets* `externalId` (so a
      * repeated call can't accidentally wipe it); this is the explicit clear path.
+     *
+     * Pass the anonymous id the wrapper itself rotated to. Wrappers keep their
+     * own copy, and when each side minted its own at logout the two disagreed:
+     * whatever the guest did through native (push token, events) landed on one
+     * id, the wrapper's next login sent the other, and the server never merged
+     * the guest into the account. Without an id, one is minted here, as before.
      */
-    fun clearBridgeIdentity(context: Context) {
+    fun clearBridgeIdentity(context: Context, anonymousId: String? = null) {
+        if (this::identifyBatcher.isInitialized) {
+            val batcher = identifyBatcher
+            scope.launch { runCatching { batcher.flush() } }
+        }
         externalId = null
         if (this::api.isInitialized) api.identityHash = null
         val bridgeStore = if (this::store.isInitialized) store else PayghaamStore(context.applicationContext)
         scope.launch {
             bridgeStore.clearExternalId()
-            anonymousId = bridgeStore.resetAnonymousId()
+            this@Payghaam.anonymousId = bridgeStore.resetAnonymousId(anonymousId)
+            handPushTokenToGuest(currentIdentity())
         }
     }
 
@@ -530,20 +544,22 @@ object Payghaam {
     // dispatch, deep-link fallback, foreground session timing) and calls these
     // only for the network leg. Requires [persistBridgeConfig] to have run first.
 
-    /** Raw identify call — the wrapper's own device-context snapshot goes in [deviceContext]. */
+    /**
+     * Raw identify call — the wrapper's own device-context snapshot goes in [deviceContext].
+     *
+     * Batched with channel registrations, so a wrapper's session ping and its
+     * push/email/SMS registrations at launch leave as one request.
+     */
     suspend fun bridgeIdentify(deviceContext: Map<String, Any?>? = null) {
         if (!canSend) return
-        withContext(Dispatchers.IO) {
-            api.identify(
-                externalId = externalId,
-                anonymousId = anonymousId,
-                language = languageOverride,
-                deviceContext = deviceContext
-            )
-        }
+        identifyBatcher.add(currentIdentity(), deviceContext = deviceContext ?: emptyMap())
     }
 
-    /** Generic channel subscription (push token, email, SMS) for the current user. */
+    /**
+     * Generic channel subscription (push token, email, SMS) for the current user.
+     * Wrappers route every registration through here, so they get batching,
+     * unchanged-value skipping and queue supersession without their own copy.
+     */
     suspend fun bridgeAddSubscription(
         type: SubscriptionType,
         token: String,
@@ -551,18 +567,16 @@ object Payghaam {
         deviceOs: String? = null,
         appVersion: String? = null,
     ) {
-        if (!canSend) return
-        withContext(Dispatchers.IO) {
-            api.addSubscription(
-                externalId = externalId,
-                anonymousId = anonymousId,
-                type = type,
-                token = token,
-                deviceModel = deviceModel,
-                deviceOs = deviceOs,
-                appVersion = appVersion
-            )
+        val extras = buildMap<String, Any?> {
+            deviceModel?.let { put("deviceModel", it) }
+            deviceOs?.let { put("deviceOs", it) }
+            appVersion?.let { put("appVersion", it) }
         }
+        if (type == SubscriptionType.ANDROID_PUSH) {
+            rememberPushToken(token)
+            pushExtras = extras.ifEmpty { pushChannelExtras() }
+        }
+        registerChannel(type, token, extras)
     }
 
     suspend fun bridgeSetLanguage(language: String?) {
@@ -586,14 +600,112 @@ object Payghaam {
     }
 
     suspend fun bridgeRemoveSubscription(type: SubscriptionType, token: String) {
-        if (!canSend) return
-        api.removeSubscription(externalId, anonymousId, type, token)
+        removeChannel(type, token)
     }
 
     /** Drains anything the offline queue accumulated. Safe to call repeatedly. */
     suspend fun bridgeFlushQueue() {
         if (!this::api.isInitialized) return
         withContext(Dispatchers.IO) { runCatching { api.queue?.flush() } }
+    }
+
+    // ── Batched identify and channel registration ─────────────────────────────
+
+    /** Device fields sent with the push token; a wrapper may supply its own. */
+    @Volatile
+    private var pushExtras: Map<String, Any?>? = null
+
+    private fun pushChannelExtras(): Map<String, Any?> =
+        pushExtras ?: mapOf("deviceOs" to "Android ${Build.VERSION.RELEASE}")
+
+    private fun currentIdentity() = Identity(externalId, anonymousId, languageOverride)
+
+    /**
+     * Move this device's push token off the user who just logged out, now.
+     *
+     * The server delivers to whichever profile holds the token. Logout used to
+     * change only the local identity, so the token stayed on the old user until
+     * the next session ping, and their notifications kept arriving on a phone
+     * they had signed out of, possibly in someone else's hands. An identify for
+     * the new guest carries the token (see [sendIdentify]), and the server moves
+     * it to that guest.
+     *
+     * Skipped when someone logged in again before this ran: their login request
+     * already carries the token to them, and sending this afterwards would pull
+     * it back to the guest. [sendIdentify] repeats the check, attaching the token
+     * only to a batch for the current identity, in case a login arrives while
+     * this is waiting to send.
+     */
+    private suspend fun handPushTokenToGuest(guest: Identity) {
+        if (!canSend || !this::identifyBatcher.isInitialized) return
+        if (currentToken == null || currentIdentity() != guest) return
+        runCatching {
+            identifyBatcher.stage(guest, deviceContext = emptyMap())
+            identifyBatcher.flush()
+        }
+    }
+
+    /**
+     * Persisted so the session ping at cold start — which runs before FCM hands
+     * the token over again — can still carry it.
+     */
+    private fun rememberPushToken(token: String) {
+        currentToken = token
+        if (this::store.isInitialized) store.setString(PayghaamStore.KEY_PUSH_TOKEN, token)
+    }
+
+    /**
+     * Queue a channel for the next identify, unless exactly this value already
+     * reached the server for this user recently (see [ChannelRegistry]).
+     */
+    private suspend fun registerChannel(
+        type: SubscriptionType,
+        token: String,
+        extras: Map<String, Any?> = emptyMap(),
+    ): SendOutcome {
+        if (!canSend) return SendOutcome.SKIPPED
+        val identity = currentIdentity()
+        if (channelRegistry.isFresh(identity.key, type.wire, token)) return SendOutcome.SKIPPED
+        return identifyBatcher.add(identity, channel = extras + mapOf("type" to type.wire, "token" to token))
+    }
+
+    private suspend fun removeChannel(type: SubscriptionType, token: String) {
+        if (!canSend) return
+        // A pending add must reach the server before the remove does; otherwise
+        // add-then-remove within the batching window lands as remove-then-add and
+        // the channel the user just removed comes back.
+        runCatching { identifyBatcher.flush() }
+        channelRegistry.forget(currentIdentity().key, type.wire)
+        withContext(Dispatchers.IO) { api.removeSubscription(externalId, anonymousId, type, token) }
+    }
+
+    private suspend fun sendIdentify(batch: IdentifyBatch): SendOutcome {
+        if (!canSend) return SendOutcome.SKIPPED
+        val channels = LinkedHashMap(batch.channels)
+        // The device push token rides on every identify for the current user.
+        // Delivery picks the endpoint with the newest `lastActiveAt`, and only a
+        // registration bumps it; skipping unchanged tokens without this would let
+        // a device registered once yesterday outrank the one in daily use. Only
+        // for the current user: a batch flushed at logout belongs to someone who
+        // no longer owns this device.
+        val push = SubscriptionType.ANDROID_PUSH.wire
+        val token = currentToken
+        if (push !in channels && token != null && batch.identity == currentIdentity()) {
+            channels[push] = pushChannelExtras() + mapOf("type" to push, "token" to token)
+        }
+        val subscriptions = channels.keys.sorted().mapNotNull { channels[it] }
+        val outcome = withContext(Dispatchers.IO) {
+            api.identifyBatch(
+                externalId = batch.identity.externalId,
+                anonymousId = batch.identity.anonymousId,
+                language = batch.identity.language,
+                deviceContext = batch.deviceContext.takeIf { it.isNotEmpty() },
+                subscriptions = subscriptions,
+            )
+        }
+        // Only once the server has them: a queued request may yet be dropped.
+        if (outcome == SendOutcome.SENT) channelRegistry.markSent(batch.identity.key, subscriptions)
+        return outcome
     }
 
     /**

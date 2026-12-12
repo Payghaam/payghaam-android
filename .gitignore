@@ -16,3 +16,6 @@ private.pgp
 public.asc
 *.pgp
 *.asc
+
+# Kotlin compiler daemon cache
+.kotlin/

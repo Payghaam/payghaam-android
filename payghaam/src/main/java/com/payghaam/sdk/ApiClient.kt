@@ -29,7 +29,36 @@ internal class ApiClient(private val config: PayghaamConfig) {
         aliases: List<Map<String, String>>? = null,
         tags: Map<String, Any?>? = null,
         deviceContext: Map<String, Any?>? = null,
-    ): JSONObject = post("/users", JSONObject().apply {
+    ): JSONObject = post("/users", identifyBody(externalId, anonymousId, language, aliases, tags, deviceContext, null))
+
+    /**
+     * Identify carrying every channel for this user in `subscriptions` — the
+     * server upserts each one in the same transaction it uses for
+     * /sdk/subscriptions. Reports [SendOutcome.QUEUED] rather than pretending a
+     * parked request was sent, so a channel is only remembered as registered
+     * once the server has it.
+     */
+    fun identifyBatch(
+        externalId: String?,
+        anonymousId: String?,
+        language: String?,
+        deviceContext: Map<String, Any?>?,
+        subscriptions: List<Map<String, Any?>>,
+    ): SendOutcome = sendWithOutcome(
+        "POST",
+        "/users",
+        identifyBody(externalId, anonymousId, language, null, null, deviceContext, subscriptions),
+    )
+
+    private fun identifyBody(
+        externalId: String?,
+        anonymousId: String?,
+        language: String?,
+        aliases: List<Map<String, String>>?,
+        tags: Map<String, Any?>?,
+        deviceContext: Map<String, Any?>?,
+        subscriptions: List<Map<String, Any?>>?,
+    ): JSONObject = JSONObject().apply {
         externalId?.let { put("externalId", it) }
         anonymousId?.let { put("anonymousId", it) }
         language?.let { put("language", it) }
@@ -42,7 +71,12 @@ internal class ApiClient(private val config: PayghaamConfig) {
         deviceContext?.forEach { (k, v) ->
             if (v != null) put(k, v)
         }
-    })
+        if (!subscriptions.isNullOrEmpty()) {
+            val list = JSONArray()
+            subscriptions.forEach { sub -> list.put(JSONObject(sub.filterValues { it != null })) }
+            put("subscriptions", list)
+        }
+    }
 
     fun track(
         name: String,
@@ -164,7 +198,18 @@ internal class ApiClient(private val config: PayghaamConfig) {
     private fun put(path: String, body: JSONObject): JSONObject =
         sendOrQueue("PUT", path, body)
 
-    private fun sendOrQueue(method: String, path: String, body: JSONObject): JSONObject {
+    private fun sendWithOutcome(method: String, path: String, body: JSONObject): SendOutcome {
+        var queued = false
+        sendOrQueue(method, path, body) { queued = true }
+        return if (queued) SendOutcome.QUEUED else SendOutcome.SENT
+    }
+
+    private fun sendOrQueue(
+        method: String,
+        path: String,
+        body: JSONObject,
+        onQueued: () -> Unit = {},
+    ): JSONObject {
         return try {
             val res = request(method, path, body)
             queue?.flush()
@@ -178,6 +223,7 @@ internal class ApiClient(private val config: PayghaamConfig) {
                 // "Payghaam" when a call seems to vanish.
                 Log.w("Payghaam", "$method ${config.apiRoot}$path failed, queued for retry: $t")
                 q.enqueue(method, path, body)
+                onQueued()
                 JSONObject()
             } else {
                 Log.e("Payghaam", "$method ${config.apiRoot}$path failed (non-retryable): $t")

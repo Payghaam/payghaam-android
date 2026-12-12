@@ -66,6 +66,8 @@ internal class PayghaamStore(private val context: Context) {
         val KEY_CFG_API_KEY = stringPreferencesKey("cfg_api_key")
         val KEY_CFG_BASE_URL = stringPreferencesKey("cfg_base_url")
         val KEY_QUEUE = stringPreferencesKey("queue_v1")
+        val KEY_CHANNELS_SENT = stringPreferencesKey("channels_sent_v1")
+        val KEY_PUSH_TOKEN = stringPreferencesKey("push_token")
     }
 
     init {
@@ -133,8 +135,9 @@ internal class PayghaamStore(private val context: Context) {
         return newId
     }
 
-    suspend fun resetAnonymousId(): String {
-        val newId = java.util.UUID.randomUUID().toString().lowercase()
+    /** Rotate to [id] when given (a wrapper's own rotation), otherwise to a fresh one. */
+    suspend fun resetAnonymousId(id: String? = null): String {
+        val newId = id?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString().lowercase()
         cachedAnonymousId = newId
         dataStore.edit { prefs -> prefs[KEY_ANONYMOUS_ID] = newId }
         return newId
@@ -216,5 +219,31 @@ internal class PayghaamStore(private val context: Context) {
         dataStore.edit { prefs ->
             prefs[KEY_QUEUE] = raw
         }
+    }
+
+    // ── Channel registration ─────────────────────────────────────────────────
+    //
+    // Read synchronously on the registration path, so values are cached after
+    // the first read and written through in the background, like the queue.
+
+    private val stringCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun getStringSync(key: androidx.datastore.preferences.core.Preferences.Key<String>): String? {
+        stringCache[key.name]?.let { return it }
+        val value = runBlocking(Dispatchers.IO) {
+            runCatching { dataStore.data.first()[key] }.getOrNull()
+        }
+        if (value != null) stringCache[key.name] = value
+        return value
+    }
+
+    fun setString(key: androidx.datastore.preferences.core.Preferences.Key<String>, value: String) {
+        stringCache[key.name] = value
+        scope.launch { dataStore.edit { prefs -> prefs[key] = value } }
+    }
+
+    fun channelRegistryStorage(): ChannelRegistry.Storage = object : ChannelRegistry.Storage {
+        override fun read(): String? = getStringSync(KEY_CHANNELS_SENT)
+        override fun write(value: String) = setString(KEY_CHANNELS_SENT, value)
     }
 }
