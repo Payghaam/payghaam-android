@@ -232,6 +232,17 @@ internal class ApiClient(private val config: PayghaamConfig) {
         }
     }
 
+    /**
+     * The in-app message list for one user. Never queued: an offline sync has
+     * nothing to replay later, and the SDK falls back to the cached list.
+     */
+    fun syncInApp(externalId: String?, anonymousId: String?): JSONObject {
+        val body = JSONObject()
+        externalId?.let { body.put("externalId", it) }
+        anonymousId?.let { body.put("anonymousId", it) }
+        return request("POST", "/in-app-messages/sync", body)
+    }
+
     /** Direct request without queueing — used by OfflineQueue's drain. */
     internal fun rawRequest(method: String, path: String, body: JSONObject): JSONObject =
         request(method, path, body)
