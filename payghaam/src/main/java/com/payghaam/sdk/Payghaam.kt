@@ -1,5 +1,7 @@
 package com.payghaam.sdk
 
+import com.payghaam.sdk.inapp.PayghaamInApp
+
 import android.Manifest
 import android.app.Activity
 import android.app.Application
@@ -82,6 +84,12 @@ object Payghaam {
     val isInitialized: Boolean
         get() = this::config.isInitialized
 
+    private var inAppInstance: PayghaamInApp? = null
+
+    /** In-app messages. Available once [initialize] (or a wrapper's setup) has run. */
+    val inApp: PayghaamInApp
+        get() = checkNotNull(inAppInstance) { "Payghaam.initialize must be called before using inApp" }
+
     private val canSend: Boolean
         get() = isInitialized && (!config.requireConsent || consentGiven)
 
@@ -89,6 +97,32 @@ object Payghaam {
     fun initialize(context: Context, cfg: PayghaamConfig) {
         setupCore(context, cfg)
         registerForegroundTracking(appContext)
+        createInApp(autoSessions = true)
+    }
+
+    /**
+     * Once per process. Wrappers get one without automatic sessions: they own
+     * session timing and call [bridgeStartInAppSession].
+     */
+    private fun createInApp(autoSessions: Boolean) {
+        if (inAppInstance != null) return
+        inAppInstance = PayghaamInApp(
+            appContext,
+            PayghaamInApp.Host(
+                sync = {
+                    check(canSend) { "not initialised or no consent" }
+                    api.syncInApp(externalId, anonymousId)
+                },
+                track = { name, properties ->
+                    if (canSend) scope.launch { runCatching { api.track(name, externalId, anonymousId, properties) } }
+                },
+                addTag = { key, value -> scope.launch { runCatching { addTag(key, value) } } },
+                removeTag = { key -> scope.launch { runCatching { removeTag(key) } } },
+                trackEvent = { name, properties -> scope.launch { runCatching { trackEvent(name, properties) } } },
+                identityKey = { externalId?.let { "ext:$it" } ?: "anon:$anonymousId" },
+            ),
+            autoSessions,
+        )
     }
 
     /**
@@ -272,6 +306,7 @@ object Payghaam {
             identifyBatcher.flush()
         } catch (_: Exception) {}
         scope.launch { runPostLoginTasks() }
+        inAppInstance?.identityChanged()
     }
 
     suspend fun logout() {
@@ -284,6 +319,12 @@ object Payghaam {
         store.clearExternalId()
         anonymousId = store.resetAnonymousId()
         handPushTokenToGuest(currentIdentity())
+        inAppInstance?.identityChanged()
+    }
+
+    /** The screen the user is on, for in-app messages limited to screens. */
+    fun trackScreen(name: String?) {
+        inAppInstance?.setScreen(name)
     }
 
     fun getAnonymousId(): String = anonymousId
@@ -329,6 +370,9 @@ object Payghaam {
 
     suspend fun trackEvent(name: String, properties: Map<String, Any?>? = null) {
         if (!canSend) return
+        // Before the network: a message triggered by this event should not wait
+        // for the request, or fail to show because the device is offline.
+        inAppInstance?.logEvent(name, properties)
         api.track(name, externalId, anonymousId, properties)
     }
 
@@ -577,6 +621,27 @@ object Payghaam {
             pushExtras = extras.ifEmpty { pushChannelExtras() }
         }
         registerChannel(type, token, extras)
+    }
+
+    /**
+     * Wrappers own session timing, so they start the in-app session themselves,
+     * after their own session-start logic.
+     */
+    fun bridgeStartInAppSession(activity: android.app.Activity? = null) {
+        if (!isInitialized) return
+        createInApp(autoSessions = false)
+        activity?.let { inAppInstance?.attachActivity(it) }
+        inAppInstance?.startSession()
+    }
+
+    /**
+     * The wrapper's host Activity. Its lifecycle callbacks were registered after
+     * that Activity resumed, so without this the first message has nowhere to show.
+     */
+    fun bridgeAttachInAppActivity(activity: android.app.Activity) {
+        if (!isInitialized) return
+        createInApp(autoSessions = false)
+        inAppInstance?.attachActivity(activity)
     }
 
     suspend fun bridgeSetLanguage(language: String?) {
