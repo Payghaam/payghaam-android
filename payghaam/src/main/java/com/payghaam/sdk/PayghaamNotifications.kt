@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
@@ -52,6 +53,14 @@ internal object PayghaamNotifications {
     private const val CHANNEL_NAME = "Notifications"
     private const val IMAGE_TIMEOUT_MS = 5_000
 
+    /**
+     * Manifest `<meta-data>` naming the small icon, in order. The second is
+     * Firebase's own, which many apps already set.
+     */
+    internal const val META_ICON = "com.payghaam.sdk.notification_icon"
+    internal const val META_ICON_FIREBASE = "com.google.firebase.messaging.default_notification_icon"
+    private val ICON_META_DATA = listOf(META_ICON, META_ICON_FIREBASE)
+
     /** API level that introduced Notification.ProgressStyle / promoted ongoing. */
     private const val SDK_LIVE_UPDATES = 36
 
@@ -86,7 +95,7 @@ internal object PayghaamNotifications {
         builder.setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
-            .setSmallIcon(context.applicationInfo.icon)
+            .setSmallIcon(smallIcon(context))
             .setContentIntent(tapIntent(context, data, id))
 
         // Rich image. Safe to fetch inline: onMessageReceived already runs off the
@@ -153,7 +162,7 @@ internal object PayghaamNotifications {
             // a tracker refreshing every 30s would be unusable. The first post
             // still gets the user's attention; the rest just redraw.
             .setOnlyAlertOnce(true)
-            .setSmallIcon(context.applicationInfo.icon)
+            .setSmallIcon(smallIcon(context))
             .setContentIntent(tapIntent(context, data, id))
 
         if (Build.VERSION.SDK_INT >= SDK_LIVE_UPDATES) {
@@ -340,6 +349,27 @@ internal object PayghaamNotifications {
         }
         return PendingIntent.getActivity(context, id, launch, flags)
     }
+
+    /**
+     * The status bar icon. Android draws only its alpha channel, so a full-colour
+     * launcher icon shows as a solid blob; apps name a one-colour one in their
+     * manifest. Falls back to the launcher icon, as a notification without a
+     * small icon is rejected by the system.
+     */
+    private fun smallIcon(context: Context): Int {
+        val metaData = try {
+            context.packageManager
+                .getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+                .metaData
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+        return pickSmallIcon(context.applicationInfo.icon) { metaData?.getInt(it, 0) ?: 0 }
+    }
+
+    /** First of [ICON_META_DATA] that is set, else [launcherIcon]. [resourceFor] gives 0 when unset. */
+    internal fun pickSmallIcon(launcherIcon: Int, resourceFor: (String) -> Int): Int =
+        ICON_META_DATA.firstNotNullOfOrNull { key -> resourceFor(key).takeIf { it != 0 } } ?: launcherIcon
 
     private fun notificationId(message: RemoteMessage): Int =
         (message.data[KEY_MESSAGE_ID] ?: message.messageId ?: System.currentTimeMillis().toString())

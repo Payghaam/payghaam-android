@@ -92,6 +92,22 @@ override fun onNewIntent(intent: Intent) {
 Reserved payload keys: `ek_message_id`, `ek_url`, `ek_image`, `ek_sound`, `ek_opened`,
 `title`, `body`.
 
+## Notification icon
+
+Android draws the status bar icon from its alpha channel only, so a full-colour
+launcher icon shows as a solid blob. Add a one-colour drawable on a transparent
+background and name it in your manifest, inside `<application>`:
+
+```xml
+<meta-data
+    android:name="com.payghaam.sdk.notification_icon"
+    android:resource="@drawable/ic_notification" />
+```
+
+Without it the SDK uses Firebase's
+`com.google.firebase.messaging.default_notification_icon` if you set that, and
+otherwise your launcher icon.
+
 ## Manifest
 
 The SDK ships `PayghaamFirebaseMessagingService`, which draws the notification and
